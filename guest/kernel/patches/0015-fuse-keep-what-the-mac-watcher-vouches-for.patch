@@ -1,0 +1,1064 @@
+# Header: Apple's virtiofs server lets the guest cache a name or attributes
+# for one second, then FUSE asks it again. Kiri's agent already writes every
+# change the Mac's file watcher sees to /proc/kiri-fsnotify (0006, 0009,
+# 0013), so the guest could keep what nobody changed for much longer (#1044).
+# fs/fuse/kiri.c keeps a name or attributes the server confirmed, past the
+# server's timeout, while the agent vouches for them: it named the tree with
+# W, and keeps renewing with L that every change up to then has been
+# written; a renewal holds for 750 ms, and the agent sends one every 250 ms.
+# A change to PATH expires PATH in any ASCII case (the Mac ignores case) and,
+# after C, D and S, what is cached of its directory (another file under PATH
+# comes as an M and an S). A reply to a request sent before a change is then
+# neither kept nor, as with FUSE_NOTIFY_INVAL_INODE, stored over what is
+# cached, so it can't make a fresher one look outdated. Anything the agent
+# can't vouch for ends everything kept: a lapsed lease, lost changes (E), the
+# trees forgotten (R), a deleted directory or one a lookup finds gone, a line
+# it can't read. Only a directory or a file with one link, under a named
+# tree, by a printable ASCII path, below directories kept themselves, is
+# kept; the rest keeps the server's timeouts, as does every name after ten
+# minutes. Only the name the server confirmed is kept, not another of the
+# same inode, stale or expired by a change. A lookup that gives a cached
+# directory another name ends everything kept. A kept name stays in the
+# dentry cache once unused.
+--- a/fs/fuse/Makefile
++++ b/fs/fuse/Makefile
+@@ -13,6 +13,7 @@
+ fuse-y := trace.o	# put trace.o first so we see ftrace errors sooner
+ fuse-y += dev.o dir.o file.o inode.o control.o xattr.o acl.o readdir.o ioctl.o
+ fuse-y += iomode.o
++fuse-y += kiri.o
+ fuse-$(CONFIG_FUSE_DAX) += dax.o
+ fuse-$(CONFIG_FUSE_PASSTHROUGH) += passthrough.o backing.o
+ fuse-$(CONFIG_SYSCTL) += sysctl.o
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -128,6 +128,11 @@
+ 	/* Which attributes are invalid */
+ 	u32 inval_mask;
+ 
++	/** Kiri: jiffies since the name and the attributes have been kept
++	    past their timeouts, 0 for not kept (kiri.c) */
++	u64 kiri_entry;
++	u64 kiri_attr;
++
+ 	/** The sticky bit in inode->i_mode may have been removed, so
+ 	    preserve the original mode */
+ 	umode_t orig_i_mode;
+@@ -898,6 +903,12 @@
+ 	/** Version counter for evict inode */
+ 	atomic64_t evict_ctr;
+ 
++	/** Kiri: what the Mac's file watcher vouches for (kiri.c) */
++	u64 kiri_lease;
++	u64 kiri_reset;
++	atomic64_t kiri_gen;
++	struct fuse_kiri_roots __rcu *kiri_roots;
++
+ 	/* maximum file name length */
+ 	u32 name_max;
+ 
+@@ -1256,6 +1267,26 @@
+ 
+ void fuse_invalidate_entry_cache(struct dentry *entry);
+ 
++void fuse_dir_changed(struct inode *dir);
++bool fuse_dentry_current(struct dentry *entry);
++
++/* kiri.c */
++struct fuse_kiri_roots;
++bool fuse_kiri_kept(struct fuse_conn *fc, u64 since);
++bool fuse_kiri_active(struct fuse_conn *fc);
++u64 fuse_kiri_gen(struct fuse_conn *fc);
++void fuse_kiri_bump(struct fuse_conn *fc);
++void fuse_kiri_reset(struct fuse_conn *fc);
++void fuse_kiri_unkeep(struct inode *inode);
++void fuse_kiri_stale(struct inode *inode);
++void fuse_kiri_moved(struct inode *inode);
++void fuse_kiri_keep(struct inode *inode, struct dentry *dentry, u64 gen,
++		    u64 attr_version, bool entry);
++void fuse_kiri_renew(struct fuse_conn *fc);
++int fuse_kiri_watch(struct fuse_conn *fc, const char *root);
++void fuse_kiri_forget(struct fuse_conn *fc);
++void fuse_kiri_free(struct fuse_conn *fc);
++
+ void fuse_invalidate_atime(struct inode *inode);
+ 
+ u64 fuse_time_to_jiffies(u64 sec, u32 nsec);
+--- /dev/null
++++ b/fs/fuse/kiri.c
+@@ -0,0 +1,358 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Kiri: keep names and attributes cached from the Mac's share for longer
++ * than Apple's virtiofs server allows (one second), for as long as the Mac's
++ * file watcher vouches for them.
++ *
++ * The server never tells the guest that a file changed, so FUSE asks again
++ * once its timeouts run out. Kiri's agent hears of every change on the Mac
++ * from the Mac's file watcher and writes it to /proc/kiri-fsnotify, which
++ * expires what the guest has cached for it (fs/notify/kiri_inject.c). Once
++ * the agent says the watcher covers a directory tree ("watch") and keeps
++ * saying, at least every KIRI_LEASE, that every change up to then has been
++ * written ("renew"), a name or attributes the server confirmed in that tree
++ * stay valid without asking again: until a change expires them, a reset, the
++ * lease lapses, or KIRI_KEEP_MAX.
++ *
++ * Only what the watcher can name is kept: a directory or a file with one
++ * link, under a watched tree, by a printable ASCII path, below directories
++ * kept themselves. Anything else keeps the server's timeouts. A reset (lost
++ * changes, a lapsed lease, a tree no longer watched, a directory deleted, or
++ * found gone or given another name by a lookup) ends everything kept until
++ * then. A kept name stays cached once unused (fuse_dentry_delete). Each
++ * name is kept on its own: only one the server confirmed since its inode
++ * began to be kept (fuse_dentry_kept in dir.c), not a stale one of the
++ * same inode.
++ *
++ * fuse_inode::kiri_entry and kiri_attr hold the jiffies at which the name
++ * and the attributes were last kept, 0 for not kept. A server reply that
++ * raced with a change written meanwhile is not kept: kiri_gen counts the
++ * writes, and is read before the request and checked after keeping. Nor are
++ * its attributes stored (fuse_kiri_stale): a stale reply stored after the
++ * change would otherwise make a fresh one look outdated.
++ */
++
++#include "fuse_i.h"
++
++#include <linux/dcache.h>
++#include <linux/fs.h>
++#include <linux/jiffies.h>
++#include <linux/mutex.h>
++#include <linux/posix_acl.h>
++#include <linux/rcupdate.h>
++#include <linux/seqlock.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++/* How long one renewal keeps what is kept: the agent renews every quarter
++ * second, so that a change the watcher could not report stays unseen no
++ * longer than Apple's own timeout */
++#define KIRI_LEASE	(3 * HZ / 4)
++/* Ask the server again at least this often, renewed or not */
++#define KIRI_KEEP_MAX	(600 * HZ)
++#define KIRI_ROOTS_MAX	64
++
++/* The watched trees: n paths from the share's root ("/Users/a/b"), each
++ * ending in '\0', in buf[len] */
++struct fuse_kiri_roots {
++	struct rcu_head rcu;
++	unsigned int n;
++	size_t len;
++	char buf[];
++};
++
++/* Serializes the agent's writes to the roots and the lease */
++static DEFINE_MUTEX(kiri_lock);
++
++bool fuse_kiri_kept(struct fuse_conn *fc, u64 since)
++{
++	u64 now = get_jiffies_64();
++
++	return since && time_after64(since, READ_ONCE(fc->kiri_reset)) &&
++	       time_before64(now, READ_ONCE(fc->kiri_lease)) &&
++	       time_before64(now, since + KIRI_KEEP_MAX);
++}
++
++/* May anything be kept now? */
++bool fuse_kiri_active(struct fuse_conn *fc)
++{
++	return rcu_access_pointer(fc->kiri_roots) &&
++	       time_before64(get_jiffies_64(), READ_ONCE(fc->kiri_lease));
++}
++
++/* Read before a request whose reply may be kept */
++u64 fuse_kiri_gen(struct fuse_conn *fc)
++{
++	u64 gen = atomic64_read(&fc->kiri_gen);
++
++	smp_mb();
++	return gen;
++}
++
++/* A change is being written: replies to requests sent before it are not
++ * kept. Called before expiring what it changes. */
++void fuse_kiri_bump(struct fuse_conn *fc)
++{
++	atomic64_inc(&fc->kiri_gen);
++	smp_mb__after_atomic();
++}
++
++/* Nothing kept until now stays kept. The generation goes first, so that a
++ * reply kept on another CPU either sees it or was kept before the reset's
++ * time. The time never goes back: a reset on another CPU may have stored a
++ * later one. */
++void fuse_kiri_reset(struct fuse_conn *fc)
++{
++	u64 now, old;
++
++	fuse_kiri_bump(fc);
++	now = get_jiffies_64();
++	old = READ_ONCE(fc->kiri_reset);
++	while (time_after64(now, old) &&
++	       !try_cmpxchg64(&fc->kiri_reset, &old, now))
++		;
++}
++
++void fuse_kiri_unkeep(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	WRITE_ONCE(fi->kiri_entry, 0);
++	WRITE_ONCE(fi->kiri_attr, 0);
++}
++
++/* The Mac changed `inode`: its attributes are asked for again, and a reply
++ * to a request sent before now is not stored, as for
++ * FUSE_NOTIFY_INVAL_INODE. Else a stale reply arriving after the change
++ * would be stored, and the fresh one after it skipped as older. */
++void fuse_kiri_stale(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	spin_lock(&fi->lock);
++	fi->attr_version = atomic64_inc_return(&get_fuse_conn(inode)->attr_version);
++	spin_unlock(&fi->lock);
++	WRITE_ONCE(fi->kiri_attr, 0);
++	fuse_invalidate_attr(inode);
++	forget_all_cached_acls(inode);
++}
++
++/* A lookup gave a directory's cached name to the name looked up: another
++ * case of it, a letter the Mac folds to ASCII (the Kelvin sign), or its new
++ * name after a move on the Mac. The watcher names what changes below it as
++ * the Mac spells it, which may no longer find it: nothing kept stays kept. */
++void fuse_kiri_moved(struct inode *inode)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++
++	if (S_ISDIR(inode->i_mode) && rcu_access_pointer(fc->kiri_roots))
++		fuse_kiri_reset(fc);
++}
++
++/* Are the directories between `dentry` and the top of its watched tree all
++ * kept? `n` names lead down to it from there. A directory the watcher
++ * reported gone stays reachable by its old name from a process inside it,
++ * while the watcher reports what changes below it by its new name: nothing
++ * below it is kept until a lookup confirms it again. Called under
++ * rcu_read_lock(), in a read of rename_lock that the caller checks. */
++static bool fuse_kiri_parents_kept(struct fuse_conn *fc, struct dentry *dentry,
++				   unsigned int n)
++{
++	struct dentry *d = dentry;
++
++	for (; n > 1; n--) {
++		struct inode *inode;
++
++		d = READ_ONCE(d->d_parent);
++		inode = d_inode_rcu(d);
++		if (!inode || d_unhashed(d) ||
++		    !fuse_kiri_kept(fc, READ_ONCE(get_fuse_inode(inode)->kiri_entry)))
++			return false;
++	}
++	return true;
++}
++
++/* Is `dentry` under a watched tree, by a path the watcher spells as the
++ * guest does, below directories it vouches for? */
++static bool fuse_kiri_watched(struct fuse_conn *fc, struct dentry *dentry)
++{
++	const struct fuse_kiri_roots *roots;
++	const char *root;
++	char *buf, *p;
++	size_t len, rlen, top = 0;
++	unsigned int i, n = 0, seq;
++	bool ok = false;
++
++	if (!rcu_access_pointer(fc->kiri_roots) || d_unhashed(dentry))
++		return false;
++	/* Paths are from the share's root, not a submount's */
++	if (get_node_id(d_inode(dentry->d_sb->s_root)) != FUSE_ROOT_ID)
++		return false;
++	buf = __getname();
++	if (!buf)
++		return false;
++	/* The path and the directories above it, with no rename in between */
++	rcu_read_lock();
++	seq = read_seqbegin(&rename_lock);
++	p = dentry_path_raw(dentry, buf, PATH_MAX);
++	if (IS_ERR(p))
++		goto out;
++	for (len = 0; p[len]; len++) {
++		unsigned char c = p[len];
++
++		if (c < 0x20 || c > 0x7e)
++			goto out;
++	}
++	roots = rcu_dereference(fc->kiri_roots);
++	/* The innermost tree it is under, if trees nest */
++	for (i = 0, root = roots ? roots->buf : NULL; roots && i < roots->n;
++	     i++, root += rlen + 1) {
++		rlen = strlen(root);
++		if (len >= rlen && !memcmp(p, root, rlen) &&
++		    (p[rlen] == '\0' || p[rlen] == '/') && (!ok || rlen > top)) {
++			ok = true;
++			top = rlen;
++		}
++	}
++	if (!ok)
++		goto out;
++	for (i = top; i < len; i++)
++		if (p[i] == '/')
++			n++;
++	ok = fuse_kiri_parents_kept(fc, dentry, n) &&
++	     !read_seqretry(&rename_lock, seq);
++out:
++	rcu_read_unlock();
++	__putname(buf);
++	return ok;
++}
++
++/*
++ * The server just confirmed `inode`'s attributes and, if `entry`, the name
++ * `dentry` (NULL: a name of it in time or kept, not one a change expired,
++ * which may be another file's now). `gen` and `attr_version` were read
++ * before the request. Keep them if the watcher vouches for them.
++ */
++void fuse_kiri_keep(struct inode *inode, struct dentry *dentry, u64 gen,
++		    u64 attr_version, bool entry)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct dentry *alias = NULL;
++	u64 now = get_jiffies_64();
++	bool attr, watched;
++
++	if (!time_before64(now, READ_ONCE(fc->kiri_lease)))
++		return;
++	/* The attributes were stored, not skipped for a newer change. One
++	 * skipped for a change written meanwhile (fuse_kiri_stale) still
++	 * counts, but the generation differs, or the attributes stay
++	 * invalidated until a reply sent after the change is stored. */
++	attr = READ_ONCE(fi->attr_version) > attr_version;
++	if (!entry && !attr)
++		return;
++	/* A second link, or a name moved out of the watched trees: what was
++	 * kept of it no longer is */
++	if (!S_ISDIR(inode->i_mode) && inode->i_nlink != 1)
++		goto unkeep;
++	if (!dentry) {
++		alias = d_find_alias(inode);
++		dentry = alias;
++	}
++	watched = dentry && (!alias || fuse_dentry_current(alias)) &&
++		  fuse_kiri_watched(fc, dentry);
++	dput(alias);
++	if (!watched)
++		goto unkeep;
++
++	if (entry)
++		WRITE_ONCE(fi->kiri_entry, now);
++	if (attr)
++		WRITE_ONCE(fi->kiri_attr, now);
++	/* A change written meanwhile may have expired this inode before
++	 * these stores, from a lookup of the same name or another: undo */
++	smp_mb();
++	if (atomic64_read(&fc->kiri_gen) != gen) {
++		fuse_kiri_unkeep(inode);
++		/* The name too: in time, it would count as confirmed once the
++		 * inode is kept by another name */
++		if (entry && !alias)
++			fuse_invalidate_entry_cache(dentry);
++	}
++	return;
++unkeep:
++	fuse_kiri_unkeep(inode);
++}
++
++/* The agent: every change up to now has been written. After a lapse,
++ * changes may have been missed, so nothing kept before stays kept. */
++void fuse_kiri_renew(struct fuse_conn *fc)
++{
++	mutex_lock(&kiri_lock);
++	if (!time_before64(get_jiffies_64(), READ_ONCE(fc->kiri_lease)))
++		fuse_kiri_reset(fc);
++	WRITE_ONCE(fc->kiri_lease, get_jiffies_64() + KIRI_LEASE);
++	mutex_unlock(&kiri_lock);
++}
++
++/* The agent: changes under `root` ("/PATH" from the share's root) are
++ * written from now on. */
++int fuse_kiri_watch(struct fuse_conn *fc, const char *root)
++{
++	struct fuse_kiri_roots *old, *new;
++	size_t len = strlen(root) + 1, have;
++	const char *r;
++	unsigned int i;
++	int err = 0;
++
++	mutex_lock(&kiri_lock);
++	/* Not kept: replies to requests sent before the watcher saw the tree */
++	fuse_kiri_bump(fc);
++	old = rcu_dereference_protected(fc->kiri_roots,
++					lockdep_is_held(&kiri_lock));
++	have = old ? old->len : 0;
++	for (i = 0, r = old ? old->buf : NULL; old && i < old->n;
++	     i++, r += strlen(r) + 1) {
++		if (!strcmp(r, root))
++			goto out;
++	}
++	err = -ENOSPC;
++	if (old && old->n >= KIRI_ROOTS_MAX)
++		goto out;
++	err = -ENOMEM;
++	new = kmalloc(struct_size(new, buf, have + len), GFP_KERNEL);
++	if (!new)
++		goto out;
++	new->n = old ? old->n + 1 : 1;
++	new->len = have + len;
++	if (old)
++		memcpy(new->buf, old->buf, have);
++	memcpy(new->buf + have, root, len);
++	rcu_assign_pointer(fc->kiri_roots, new);
++	if (old)
++		kfree_rcu(old, rcu);
++	err = 0;
++out:
++	mutex_unlock(&kiri_lock);
++	return err;
++}
++
++/* The agent: no tree is watched, nothing is kept. */
++void fuse_kiri_forget(struct fuse_conn *fc)
++{
++	struct fuse_kiri_roots *old;
++
++	mutex_lock(&kiri_lock);
++	old = rcu_replace_pointer(fc->kiri_roots, NULL,
++				  lockdep_is_held(&kiri_lock));
++	fuse_kiri_reset(fc);
++	mutex_unlock(&kiri_lock);
++	if (old)
++		kfree_rcu(old, rcu);
++}
++
++/* The connection is going away */
++void fuse_kiri_free(struct fuse_conn *fc)
++{
++	kfree(rcu_dereference_protected(fc->kiri_roots, 1));
++}
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -129,7 +129,7 @@
+ 	fuse_invalidate_attr_mask(inode, STATX_BASIC_STATS);
+ }
+ 
+-static void fuse_dir_changed(struct inode *dir)
++void fuse_dir_changed(struct inode *dir)
+ {
+ 	fuse_invalidate_attr(dir);
+ 	fuse_invalidate_dir_cache(dir);
+@@ -157,10 +157,39 @@
+  */
+ void fuse_invalidate_entry_cache(struct dentry *entry)
+ {
++	struct inode *inode = d_inode(entry);
++
+ 	fuse_dentry_settime(entry, 0);
++	if (inode)
++		WRITE_ONCE(get_fuse_inode(inode)->kiri_entry, 0);
+ }
+ 
+ /*
++ * Kiri: is `entry`'s name kept past its timeout (kiri.c)? Only a name the
++ * server confirmed since its inode's name began to be kept: another name of
++ * the inode, stale or expired by a change, is not kept with it.
++ */
++static bool fuse_dentry_kept(struct fuse_conn *fc, const struct dentry *entry,
++			     struct inode *inode)
++{
++	u64 since;
++
++	if (!inode)
++		return false;
++	since = READ_ONCE(get_fuse_inode(inode)->kiri_entry);
++	return fuse_kiri_kept(fc, since) &&
++	       time_after_eq64(fuse_dentry_time(entry), since);
++}
++
++/* Kiri: is `entry`'s name in time or kept? */
++bool fuse_dentry_current(struct dentry *entry)
++{
++	return !time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
++	       fuse_dentry_kept(get_fuse_conn_super(entry->d_sb), entry,
++				d_inode(entry));
++}
++
++/*
+  * Same as fuse_invalidate_entry_cache(), but also try to remove the
+  * dentry from the hash
+  */
+@@ -200,7 +229,7 @@
+ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 				  struct dentry *entry, unsigned int flags)
+ {
+-	struct inode *inode;
++	struct inode *inode = NULL;
+ 	struct fuse_mount *fm;
+ 	struct fuse_conn *fc;
+ 	struct fuse_inode *fi;
+@@ -213,13 +242,14 @@
+ 	inode = d_inode_rcu(entry);
+ 	if (inode && fuse_is_bad(inode))
+ 		goto invalid;
+-	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
++	else if ((time_before64(fuse_dentry_time(entry), get_jiffies_64()) &&
++		  !fuse_dentry_kept(fc, entry, inode)) ||
+ 		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
+ 		 (fc->caller_owner && (flags & LOOKUP_CREATE))) {
+ 		struct fuse_entry_out outarg;
+ 		FUSE_ARGS(args);
+ 		struct fuse_forget_link *forget;
+-		u64 attr_version;
++		u64 attr_version, gen;
+ 
+ 		/* For negative dentries, always do a fresh lookup */
+ 		if (!inode)
+@@ -237,6 +267,7 @@
+ 			goto out;
+ 
+ 		attr_version = fuse_get_attr_version(fm->fc);
++		gen = fuse_kiri_gen(fm->fc);
+ 
+ 		fuse_lookup_init(fm->fc, &args, get_node_id(dir),
+ 				 name, &outarg);
+@@ -268,6 +299,7 @@
+ 				       ATTR_TIMEOUT(&outarg),
+ 				       attr_version);
+ 		fuse_change_entry_timeout(entry, &outarg);
++		fuse_kiri_keep(inode, entry, gen, attr_version, true);
+ 	} else if (inode) {
+ 		fi = get_fuse_inode(inode);
+ 		if (flags & LOOKUP_RCU) {
+@@ -282,6 +314,10 @@
+ 	return ret;
+ 
+ invalid:
++	/* Kiri: what is kept below a directory gone from this name, before
++	 * the watcher's lines for it, would stay kept for a process in it */
++	if (inode)
++		fuse_kiri_moved(inode);
+ 	ret = 0;
+ 	goto out;
+ }
+@@ -316,6 +352,10 @@
+ 
+ static int fuse_dentry_delete(const struct dentry *dentry)
+ {
++	/* Kiri: a kept name stays cached once unused, as one in time does */
++	if (fuse_dentry_kept(get_fuse_conn_super(dentry->d_sb), dentry,
++			     d_inode(dentry)))
++		return 0;
+ 	return time_before64(fuse_dentry_time(dentry), get_jiffies_64());
+ }
+ 
+@@ -428,6 +468,7 @@
+ 	struct inode *inode;
+ 	struct dentry *newent;
+ 	int err, epoch;
++	u64 gen, attr_version;
+ 	bool outarg_valid = true;
+ 	bool locked;
+ 
+@@ -436,6 +477,8 @@
+ 
+ 	fc = get_fuse_conn_super(dir->i_sb);
+ 	epoch = atomic_read(&fc->epoch);
++	gen = fuse_kiri_gen(fc);
++	attr_version = fuse_get_attr_version(fc);
+ 
+ 	locked = fuse_lock_inode(dir);
+ 	err = fuse_lookup_name(dir->i_sb, get_node_id(dir), &entry->d_name,
+@@ -456,6 +499,8 @@
+ 	err = PTR_ERR(newent);
+ 	if (IS_ERR(newent))
+ 		goto out_err;
++	if (newent)
++		fuse_kiri_moved(inode);
+ 
+ 	entry = newent ? newent : entry;
+ 	entry->d_time = epoch;
+@@ -463,6 +508,8 @@
+ 		fuse_change_entry_timeout(entry, &outarg);
+ 	else
+ 		fuse_invalidate_entry_cache(entry);
++	if (outarg_valid && inode)
++		fuse_kiri_keep(inode, entry, gen, attr_version, true);
+ 
+ 	if (inode)
+ 		fuse_advise_use_readdirplus(dir);
+@@ -1185,10 +1232,13 @@
+ 	args.in_args[1].size = newent->d_name.len + 1;
+ 	args.in_args[1].value = newent->d_name.name;
+ 	err = create_new_nondir(&invalid_mnt_idmap, fm, &args, newdir, newent, inode->i_mode);
+-	if (!err)
++	if (!err) {
+ 		fuse_update_ctime_in_cache(inode);
+-	else if (err == -EINTR)
++		/* Kept files have one link */
++		fuse_kiri_unkeep(inode);
++	} else if (err == -EINTR) {
+ 		fuse_invalidate_attr(inode);
++	}
+ 
+ 	if (err == -ENOSYS)
+ 		fm->fc->no_link = 1;
+@@ -1335,9 +1385,10 @@
+ 	struct fuse_attr_out outarg;
+ 	struct fuse_mount *fm = get_fuse_mount(inode);
+ 	FUSE_ARGS(args);
+-	u64 attr_version;
++	u64 attr_version, gen;
+ 
+ 	attr_version = fuse_get_attr_version(fm->fc);
++	gen = fuse_kiri_gen(fm->fc);
+ 
+ 	memset(&inarg, 0, sizeof(inarg));
+ 	memset(&outarg, 0, sizeof(outarg));
+@@ -1366,6 +1417,7 @@
+ 			fuse_change_attributes(inode, &outarg.attr, NULL,
+ 					       ATTR_TIMEOUT(&outarg),
+ 					       attr_version);
++			fuse_kiri_keep(inode, NULL, gen, attr_version, false);
+ 			if (stat)
+ 				fuse_fillattr(idmap, inode, &outarg.attr, stat);
+ 		}
+@@ -1400,7 +1452,8 @@
+ 	else if (request_mask & inval_mask & ~cache_mask)
+ 		sync = true;
+ 	else
+-		sync = time_before64(fi->i_time, get_jiffies_64());
++		sync = time_before64(fi->i_time, get_jiffies_64()) &&
++		       !fuse_kiri_kept(fc, READ_ONCE(fi->kiri_attr));
+ 
+ 	if (sync) {
+ 		forget_all_cached_acls(inode);
+@@ -1697,7 +1750,8 @@
+ 			(STATX_MODE | STATX_UID | STATX_GID);
+ 
+ 		if (perm_mask & READ_ONCE(fi->inval_mask) ||
+-		    time_before64(fi->i_time, get_jiffies_64())) {
++		    (time_before64(fi->i_time, get_jiffies_64()) &&
++		     !fuse_kiri_kept(fc, READ_ONCE(fi->kiri_attr)))) {
+ 			refreshed = true;
+ 
+ 			err = fuse_perm_getattr(inode, mask);
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1041,6 +1041,7 @@
+ 		}
+ 		if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH))
+ 			fuse_backing_files_free(fc);
++		fuse_kiri_free(fc);
+ 		call_rcu(&fc->rcu, delayed_release);
+ 	}
+ }
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -215,6 +215,9 @@
+ 		    fuse_stale_inode(inode, o->generation, &o->attr)) {
+ 			if (inode)
+ 				fuse_make_bad(inode);
++			/* Kiri: as when a lookup finds it gone (dir.c) */
++			if (d_really_is_positive(dentry))
++				fuse_kiri_moved(d_inode(dentry));
+ 			d_invalidate(dentry);
+ 			dput(dentry);
+ 			goto retry;
+@@ -246,6 +249,8 @@
+ 
+ 		alias = d_splice_alias(inode, dentry);
+ 		d_lookup_done(dentry);
++		if (!IS_ERR_OR_NULL(alias))
++			fuse_kiri_moved(inode);
+ 		if (alias) {
+ 			dput(dentry);
+ 			dentry = alias;
+--- a/fs/notify/kiri_inject.c
++++ b/fs/notify/kiri_inject.c
+@@ -14,17 +14,31 @@
+  *                                write and close in the VM raise)
+  *   A  PATH's attributes changed (IN_ATTRIB)
+  *   D  PATH was deleted          (IN_DELETE on its directory, IN_DELETE_SELF)
++ *   S  something changed at PATH that the Mac couldn't tell (no event)
+  *
+- * Nothing is written. Before lookups and events, a cached negative or
+- * deleted file's dentry is dropped and any other cached dentry, directories
+- * included, is expired, so the guest sees host deletes, renames,
+- * replacements, and attribute changes before Apple's cache timeout; when
+- * nobody is watching, only already-cached dentries are walked (no requests
+- * to the Mac). Mount points are left alone. PATH is looked
+- * up beneath /mnt/mac only, crossing no symlink and no mount, and /mnt/mac
+- * must be the FUSE (virtiofs) share: a name can't lead anywhere else in the
+- * VM. Only the VM's own agent may write: root, in the VM's first mount
+- * namespace, so a container can't, even as root.
++ * Nothing is written. First, a cached negative or deleted file's dentry is
++ * dropped and any other cached dentry for PATH, directories included, is
++ * expired, under any ASCII case of PATH while anything may be kept (the
++ * Mac's names ignore case), and so is what the guest knows of its directory
++ * after C, D and S. Only cached dentries are walked, no requests to the
++ * Mac. So the guest sees host deletes, renames, replacements and attribute
++ * changes before Apple's cache timeout. Mount points are left alone. Then,
++ * if anyone is watching, PATH is looked up beneath /mnt/mac only, crossing
++ * no symlink and no mount, for the event. /mnt/mac must be the FUSE
++ * (virtiofs) share: a name can't lead anywhere else in the VM.
++ *
++ * These lines let the share keep what the Mac's watcher vouches for past
++ * Apple's timeout (fs/fuse/kiri.c):
++ *
++ *   W  /mnt/mac/PATH: changes below PATH are written from now on
++ *   L  /mnt/mac: every change up to now has been written; keep what is kept
++ *      for three quarters of a second more
++ *   R  /mnt/mac: forget every W; nothing kept stays kept
++ *   E  /mnt/mac: changes may have been lost; nothing kept stays kept
++ *
++ * A line this file can't take (malformed, an unknown op, a PATH it can't
++ * walk) also ends everything kept. Only the VM's own agent may write: root,
++ * in the VM's first mount namespace, so a container can't, even as root.
+  */
+ #include <linux/dcache.h>
+ #include <linux/err.h>
+@@ -54,62 +68,213 @@
+  * then drops it and everything cached below it if the Mac has no directory
+  * or another one under that name, as Apple's cache timeout would, and keeps
+  * it if it is still the same one. Dropping it here would unhash it under a
+- * process whose working directory it is. Mount points are left alone. */
+-static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
++ * process whose working directory it is. A reply to a request sent before
++ * now is not stored (fuse_kiri_stale). Mount points are left alone, but
++ * their inode is no longer kept past Apple's timeout. Returns true for a
++ * directory. */
++static bool kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
+ {
+ 	struct inode *inode = NULL;
++	bool mounted, dropped = false, dir;
+ 
+ 	spin_lock(&dentry->d_lock);
+-	if (!d_mountpoint(dentry)) {
+-		if (d_really_is_negative(dentry) || (drop && !d_is_dir(dentry))) {
+-			__d_drop(dentry);
+-		} else {
+-			inode = d_inode(dentry);
+-			ihold(inode);
+-		}
++	mounted = d_mountpoint(dentry);
++	if (!mounted && (d_really_is_negative(dentry) ||
++			 (drop && !d_is_dir(dentry)))) {
++		__d_drop(dentry);
++		dropped = true;
+ 	}
++	if (d_really_is_positive(dentry)) {
++		inode = d_inode(dentry);
++		ihold(inode);
++	}
+ 	spin_unlock(&dentry->d_lock);
+-	if (inode) {
++	if (!inode)
++		return false;
++	dir = S_ISDIR(inode->i_mode);
++	fuse_kiri_unkeep(inode);
++	if (!mounted && !dropped) {
+ 		fuse_invalidate_entry_cache(dentry);
+-		fuse_invalidate_attr(inode);
++		fuse_kiri_stale(inode);
+ 		if (inval_data && S_ISREG(inode->i_mode))
+ 			invalidate_inode_pages2(inode->i_mapping);
+-		iput(inode);
+ 	}
++	iput(inode);
++	return dir;
+ }
+ 
+-/* Walk `rel` below `root` in the guest dcache only (no filesystem lookups or
+- * revalidations to the Mac) and drop or expire the final dentry if cached. */
+-static void kiri_drop_cached(struct dentry *root, const char *rel,
+-			     bool drop, bool inval_data)
++#define KIRI_VARIANTS	8
++#define KIRI_SCAN_MAX	16384
++
++/* A name the Mac may take for one in ASCII: it has the Kelvin sign, a long
++ * s, a sharp s (either case) or an ff, fi, fl, ffi, ffl or st ligature,
++ * which fold to ASCII letters. */
++static bool kiri_folds_to_ascii(const char *name, size_t len)
+ {
+-	struct dentry *cur = dget(root);
++	const unsigned char *c = (const unsigned char *)name;
++	size_t i;
++
++	for (i = 0; i + 1 < len; i++) {
++		if ((c[i] == 0xc5 && c[i + 1] == 0xbf) ||
++		    (c[i] == 0xc3 && c[i + 1] == 0x9f))
++			return true;
++		if (i + 2 < len &&
++		    ((c[i] == 0xe2 && c[i + 1] == 0x84 && c[i + 2] == 0xaa) ||
++		     (c[i] == 0xe1 && c[i + 1] == 0xba && c[i + 2] == 0x9e) ||
++		     (c[i] == 0xef && c[i + 1] == 0xac && c[i + 2] >= 0x80 &&
++		      c[i + 2] <= 0x86)))
++			return true;
++	}
++	return false;
++}
++
++static bool kiri_ascii(const char *name, size_t len)
++{
++	size_t i;
++
++	for (i = 0; i < len; i++)
++		if ((unsigned char)name[i] >= 0x80)
++			return false;
++	return true;
++}
++
++/* Take a reference to each cached child of `dir` named `name` in any ASCII
++ * case (only positive directories if `dirs`), into `out`. Returns how many,
++ * or -1 if there are too many to look at. */
++static int kiri_variants(struct dentry *dir, const char *name, size_t len,
++			 bool dirs, struct dentry **out)
++{
++	struct dentry *child;
++	unsigned int seen = 0;
++	int n = 0, i;
++	bool many = false;
++
++	spin_lock(&dir->d_lock);
++	hlist_for_each_entry(child, &dir->d_children, d_sib) {
++		if (++seen > KIRI_SCAN_MAX) {
++			many = true;
++			break;
++		}
++		if (child->d_flags & DCACHE_DENTRY_CURSOR ||
++		    READ_ONCE(child->d_name.len) != len)
++			continue;
++		spin_lock_nested(&child->d_lock, DENTRY_D_LOCK_NESTED);
++		if (child->d_name.len == len && !d_unhashed(child) &&
++		    !__lockref_is_dead(&child->d_lockref) &&
++		    (!dirs || (d_really_is_positive(child) && d_is_dir(child))) &&
++		    !strncasecmp(child->d_name.name, name, len)) {
++			if (n == KIRI_VARIANTS)
++				many = true;
++			else
++				out[n++] = dget_dlock(child);
++		}
++		spin_unlock(&child->d_lock);
++		if (many)
++			break;
++	}
++	spin_unlock(&dir->d_lock);
++	if (!many)
++		return n;
++	for (i = 0; i < n; i++)
++		dput(out[i]);
++	return -1;
++}
++
++/*
++ * What line `op` PATH does to the guest's cache, walking cached dentries
++ * only (no requests to the Mac): expire PATH and, after C, D and S, what is
++ * cached of its directory (another file under PATH, renamed onto it or made
++ * again, comes as an M and an S). A name the guest has cached in another
++ * case than PATH's is the same name on the Mac, so each missing name is
++ * looked for in any ASCII case if `variants` (anything may be kept:
++ * otherwise the other case lasts Apple's timeout, as it always did).
++ * Returns false if PATH's names can't be told apart from cached ones, or a
++ * directory was deleted, so that nothing kept stays kept.
++ */
++static bool kiri_expire(struct dentry *root, char op, const char *rel,
++			bool variants)
++{
++	struct dentry *cur = dget(root), *found[KIRI_VARIANTS];
+ 	const char *p = rel;
++	bool ok = true;
++	int n, i;
+ 
+-	while (*p) {
++	for (;;) {
+ 		const char *slash = strchr(p, '/');
+ 		size_t len = slash ? (size_t)(slash - p) : strlen(p);
+ 		struct qstr name = QSTR_INIT(p, len);
+ 		struct dentry *next;
++		bool ascii = kiri_ascii(p, len);
+ 
++		if (!ascii && kiri_folds_to_ascii(p, len)) {
++			ok = false;
++			break;
++		}
+ 		next = try_lookup_noperm(&name, cur);
+-		dput(cur);
+-		if (IS_ERR_OR_NULL(next))
+-			return;
++		if (IS_ERR(next)) {
++			ok = false;
++			break;
++		}
++		n = 0;
++		if (next)
++			found[n++] = next;
+ 		if (slash) {
+-			if (!d_is_dir(next) || d_mountpoint(next)) {
+-				dput(next);
+-				return;
++			/* A directory has one cached name: any case of it */
++			if (next && d_really_is_positive(next) && d_is_dir(next)) {
++				dput(cur);
++				cur = next;
++				p = slash + 1;
++				continue;
+ 			}
+-			cur = next;
+-			p = slash + 1;
+-		} else {
+-			kiri_drop_dentry(next, drop, inval_data);
+ 			dput(next);
+-			return;
++			if (!ascii || !variants)
++				break;
++			n = kiri_variants(cur, p, len, true, found);
++			if (n < 0 || n > 1)
++				ok = false;
++			if (n != 1) {
++				for (i = 0; i < n; i++)
++					dput(found[i]);
++				break;
++			}
++			dput(cur);
++			cur = found[0];
++			p = slash + 1;
++			continue;
+ 		}
++		/* The last name: a positive one shares its inode, so what is
++		 * kept of it, with the other cases of its name */
++		if ((!next || d_really_is_negative(next)) && ascii && variants) {
++			struct dentry *more[KIRI_VARIANTS];
++			int m = kiri_variants(cur, p, len, false, more);
++
++			if (m < 0)
++				ok = false;
++			for (i = 0; i < m; i++) {
++				if (more[i] != next && n < KIRI_VARIANTS)
++					found[n++] = more[i];
++				else
++					dput(more[i]);
++			}
++		}
++		for (i = 0; i < n; i++) {
++			if (kiri_drop_dentry(found[i], op == 'D', op == 'M') &&
++			    op == 'D')
++				ok = false;
++			dput(found[i]);
++		}
++		if (op == 'C' || op == 'D' || op == 'S')
++			fuse_kiri_stale(d_inode(cur));
++		/*
++		 * After an S alone, the readdir cache goes once the new mtime
++		 * is seen (auto_inval_data).
++		 */
++		if (op == 'C' || op == 'D')
++			fuse_dir_changed(d_inode(cur));
++		break;
+ 	}
+ 	dput(cur);
++	return ok;
+ }
+ 
+ /* The file or directory was deleted outside: drop or expire its cached name,
+@@ -222,12 +387,13 @@
+ 			  size_t count, loff_t *ppos)
+ {
+ 	struct path share;
++	struct fuse_conn *fc;
+ 	char *buf, *line, *next, *rel;
+-	int err = 0;
++	int err = 0, e;
+ 
+ 	if (current->nsproxy->mnt_ns != init_task.nsproxy->mnt_ns)
+ 		return -EPERM;
+-	if (count == 0 || count > PATH_MAX + 4)
++	if (count == 0)
+ 		return -EINVAL;
+ 	if (kern_path(KIRI_SHARE, 0, &share))
+ 		return -ENOENT;
+@@ -235,8 +401,11 @@
+ 		path_put(&share);
+ 		return -EXDEV;
+ 	}
+-	buf = memdup_user_nul(ubuf, count);
++	fc = get_fuse_conn_super(share.dentry->d_sb);
++	/* A change not read: nothing kept stays kept */
++	buf = count > PATH_MAX + 4 ? ERR_PTR(-EINVAL) : memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf)) {
++		fuse_kiri_reset(fc);
+ 		path_put(&share);
+ 		return PTR_ERR(buf);
+ 	}
+@@ -246,30 +415,44 @@
+ 			*next++ = '\0';
+ 		if (!line[0])
+ 			continue;
+-		if (line[1] != '\t' || !(rel = kiri_relative(line + 2))) {
++		if (line[1] == '\t' && !strcmp(line + 2, KIRI_SHARE)) {
++			switch (line[0]) {
++			case 'L':
++				fuse_kiri_renew(fc);
++				continue;
++			case 'R':
++				fuse_kiri_forget(fc);
++				continue;
++			case 'E':
++				fuse_kiri_reset(fc);
++				continue;
++			}
++		}
++		if (line[1] != '\t' || !(rel = kiri_relative(line + 2)) ||
++		    !strchr("CMADSW", line[0])) {
++			fuse_kiri_reset(fc);
+ 			err = -EINVAL;
+ 			continue;
+ 		}
+-		/* Without a watcher there is no one to tell: walk cached
+-		 * dentries only so a batch costs no requests to the Mac. */
+-		if (!fsnotify_sb_has_watchers(share.dentry->d_sb)) {
+-			switch (line[0]) {
+-			case 'D':
+-				kiri_drop_cached(share.dentry, rel, true, false);
+-				break;
+-			case 'M':
+-				kiri_drop_cached(share.dentry, rel, false, true);
+-				break;
+-			case 'A':
+-			case 'C':
+-				kiri_drop_cached(share.dentry, rel, false, false);
+-				break;
+-			default:
+-				err = -EINVAL;
+-			}
++		if (line[0] == 'W') {
++			/* PATH from the share's root, with its leading '/' */
++			e = fuse_kiri_watch(fc, rel - 1);
++			if (e)
++				err = e;
+ 			continue;
+ 		}
+-		err = kiri_event(&share, line[0], rel);
++		/* Replies to requests sent before the change are not kept */
++		fuse_kiri_bump(fc);
++		if (!kiri_expire(share.dentry, line[0], rel,
++				 fuse_kiri_active(fc)))
++			fuse_kiri_reset(fc);
++		/* Without a watcher there is no one to tell, and a batch costs
++		 * no requests to the Mac. */
++		if (line[0] == 'S' || !fsnotify_sb_has_watchers(share.dentry->d_sb))
++			continue;
++		e = kiri_event(&share, line[0], rel);
++		if (e)
++			err = e;
+ 	}
+ 	kfree(buf);
+ 	path_put(&share);

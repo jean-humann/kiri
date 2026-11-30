@@ -1224,6 +1224,11 @@ code bind-recreate 0 env D="$D" bash "$(dirname "$0")/bind-recreate.sh"
 # container's view at once, not after Apple's one-second cache timeout
 # (guest/kernel/patches/0013, #1044).
 only mac code bind-dir-rename 0 env D="$D" bash "$(dirname "$0")/bind-dir-rename.sh"
+# What the guest keeps past that timeout, while the Mac's watcher vouches
+# for it, still follows the Mac's changes (guest/kernel/patches/0015, #1044).
+# Without and with an inotify watcher, one row each to stay within 60 s.
+only mac code bind-keep 0 env D="$D" WATCHED=no bash "$(dirname "$0")/bind-keep.sh"
+only mac code bind-keep-watched 0 env D="$D" WATCHED=yes bash "$(dirname "$0")/bind-keep.sh"
 # On macOS, Apple's virtiofs server echoes the caller's UID/GID per request
 # and caches inode attributes for 1 s; concurrent root stat/ls or
 # /proc/kiri-fsnotify walks used to overwrite shared i_uid/i_gid to 0 and

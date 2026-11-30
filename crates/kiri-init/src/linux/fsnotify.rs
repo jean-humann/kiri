@@ -5,7 +5,13 @@
 //! changes on the Mac, so the daemon watches bind sources with FSEvents and
 //! sends `OP\tPATH` lines (`Msg::FsEvents`) to the guest kernel's
 //! `/proc/kiri-fsnotify` (guest/kernel/patches/0006). Nothing is written to
-//! the files, so nothing goes back to the Mac.
+//! the files, so nothing goes back to the Mac. The same lines let the guest
+//! keep names and attributes past Apple's one-second timeout
+//! (guest/kernel/patches/0015): `S` expires a path without raising an event,
+//! `W` names a watched tree, `L` says every change up to now has been sent,
+//! `E` and `R` end what is kept. An `L` that waited here too long is dropped;
+//! a line dropped in a storm, or one that can't be written (a Mac name with a
+//! newline), ends what is kept. `R` and `W` are never dropped.
 //!
 //! On Windows (WSL 2), `C:\` is mounted over 9P (`drvfs` at `/mnt/c/...`) and
 //! Microsoft's WSL 2 kernel neither forwards Windows file-change events over
@@ -25,12 +31,19 @@ use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Where the Mac's filesystem is mounted in the VM (mod.rs).
 const MAC: &str = "/mnt/mac/";
+/// The share itself, as `L`, `E` and `R` name it.
+const SHARE: &str = "/mnt/mac";
+/// An `L` that waited longer than this to be written vouches for nothing:
+/// the guest counts its lease from when it reads it.
+const LEASE_WAIT: Duration = Duration::from_millis(150);
 const PROC: &str = "/proc/kiri-fsnotify";
 /// Lines waiting to be raised; past this, new ones are dropped (a watcher
-/// that missed a change in a storm hears of the next one).
+/// that missed a change in a storm hears of the next one), but for `R` and
+/// `W`, which are few.
 const MAX_PENDING: usize = 8192;
 /// Lines raised per turn of the agent's loop, so a storm of changes on the
 /// host doesn't hold up its other messages.
@@ -49,6 +62,10 @@ const SKIP_DIRS: [&str; 2] = ["node_modules", ".git"];
 #[derive(Default)]
 pub struct Pending {
     lines: VecDeque<String>,
+    /// When each queued `L` came, in order.
+    leases: VecDeque<Instant>,
+    /// Lines were dropped: the guest must forget what it keeps.
+    reset: bool,
     pins: Pins,
 }
 
@@ -58,15 +75,29 @@ impl Pending {
     /// is already queued would lose a delete in `D a, C a, M a, D a`. The
     /// sender merges each batch.
     pub fn add<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
-        for line in valid(lines) {
-            if self.lines.len() < MAX_PENDING {
-                self.lines.push_back(line);
+        for raw in lines {
+            let Some(line) = valid(std::iter::once(raw)).next() else {
+                // A change on the Mac the guest can't be told of: what it
+                // keeps may be stale.
+                self.reset |= raw.split_once('\t').is_some_and(|(_, path)| path.starts_with(MAC));
+                continue;
+            };
+            // The `E` sent for a dropped line ends what is kept, but leaves
+            // the trees: a dropped `R` would leave one kept that is no longer
+            // watched.
+            if self.lines.len() >= MAX_PENDING && !line.starts_with("R\t") && !line.starts_with("W\t") {
+                self.reset = true;
+                continue;
             }
+            if line.starts_with("L\t") {
+                self.leases.push_back(Instant::now());
+            }
+            self.lines.push_back(line);
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.pins.walk.is_empty()
+        self.lines.is_empty() && !self.reset && self.pins.walk.is_empty()
     }
 
     /// Raises up to PER_TURN lines. Uses `/proc/kiri-fsnotify` when present
@@ -78,16 +109,36 @@ impl Pending {
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(PROC) {
             // One write per line: the kernel answers each with its own result,
             // and a file gone again by now (ENOENT) must not drop the rest.
-            for line in self.lines.drain(..count) {
+            for line in self.next_lines(count) {
                 let _ = f.write_all(line.as_bytes());
             }
             return;
         }
+        // Nothing is kept without the file: no lease to hold to.
+        self.reset = false;
+        self.leases.clear();
         let root = wsl_automount_root();
         for line in self.lines.drain(..count) {
             raise_vfs_line(&line, root, &mut self.pins);
         }
         self.pins.walk_some(root);
+    }
+
+    /// The next `count` queued lines for `/proc/kiri-fsnotify`, without an
+    /// `L` that waited too long, after an `E` if lines were dropped (their
+    /// changes all happened before it is written).
+    fn next_lines(&mut self, count: usize) -> Vec<String> {
+        let mut out = Vec::with_capacity(count + 1);
+        if std::mem::take(&mut self.reset) {
+            out.push(format!("E\t{SHARE}\n"));
+        }
+        for line in self.lines.drain(..count) {
+            if line.starts_with("L\t") && self.leases.pop_front().is_none_or(|at| at.elapsed() > LEASE_WAIT) {
+                continue;
+            }
+            out.push(line);
+        }
+        out
     }
 }
 
@@ -156,8 +207,9 @@ fn split_wsl_drive_path<'a>(path: &'a str, automount_root: &str) -> Option<(&'a 
 
 /// The lines the raiser accepts, each ending in a newline: `C`, `M`, `A` or
 /// `D`, a tab, and a path under `/mnt/mac/` or WSL's automount root with no
-/// `..`, no NUL and no newline; or `P` or `U` and a path under WSL's
-/// automount root.
+/// `..`, no NUL and no newline; `S` or `W` and a path under `/mnt/mac/`;
+/// `L`, `E` or `R` and `/mnt/mac` itself; or `P` or `U` and a path under
+/// WSL's automount root.
 fn valid<'a>(lines: impl Iterator<Item = &'a str>) -> impl Iterator<Item = String> {
     valid_for(lines, wsl_automount_root())
 }
@@ -170,6 +222,8 @@ fn valid_for<'a>(lines: impl Iterator<Item = &'a str>, automount_root: &'a str) 
         let is_wsl = split_wsl_drive_path(path, automount_root).is_some();
         let ok = no_bad_chars && match op {
             "C" | "M" | "A" | "D" => is_mac || is_wsl,
+            "S" | "W" => is_mac,
+            "L" | "E" | "R" => path == SHARE,
             "P" | "U" => is_wsl,
             _ => false,
         };
@@ -347,7 +401,7 @@ fn chmod_same(fd: &OwnedFd, st: &libc::stat) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pending, Pins, automount_root, raise_vfs_line, raise_vfs_under, split_wsl_drive_path, valid, valid_for};
+    use super::{MAX_PENDING, Pending, Pins, automount_root, raise_vfs_line, raise_vfs_under, split_wsl_drive_path, valid, valid_for};
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::MetadataExt;
@@ -398,6 +452,56 @@ mod tests {
     fn only_paths_under_the_macs_mount() {
         let lines = ["M\t/mnt/mac/Users/a/app/main.js", "D\t/etc/passwd", "C\t/mnt/mac/../etc/x", "X\t/mnt/mac/Users/a", "M\t/mnt/mac/", "nonsense"];
         assert_eq!(valid(lines.into_iter()).collect::<Vec<_>>(), ["M\t/mnt/mac/Users/a/app/main.js\n"]);
+    }
+
+    #[test]
+    fn keeping_lines_name_the_share() {
+        let lines = [
+            "S\t/mnt/mac/Users/a/x",
+            "W\t/mnt/mac/Users/a/app",
+            "L\t/mnt/mac",
+            "E\t/mnt/mac",
+            "R\t/mnt/mac",
+            "L\t/mnt/mac/",
+            "E\t/mnt/mac/Users",
+            "W\t/mnt/c/x",
+            "S\t/mnt/mac/",
+            "W\t/mnt/mac/../etc",
+        ];
+        assert_eq!(
+            valid_for(lines.into_iter(), "/mnt/").collect::<Vec<_>>(),
+            ["S\t/mnt/mac/Users/a/x\n", "W\t/mnt/mac/Users/a/app\n", "L\t/mnt/mac\n", "E\t/mnt/mac\n", "R\t/mnt/mac\n"]
+        );
+    }
+
+    #[test]
+    fn a_late_lease_is_dropped_and_a_storm_ends_what_is_kept() {
+        let mut p = Pending::default();
+        p.add(["M\t/mnt/mac/a", "L\t/mnt/mac"].into_iter());
+        p.leases[0] -= std::time::Duration::from_secs(1);
+        p.add(["L\t/mnt/mac"].into_iter());
+        assert_eq!(p.next_lines(3), ["M\t/mnt/mac/a\n", "L\t/mnt/mac\n"]);
+        assert!(p.leases.is_empty());
+        let many: Vec<String> = (0..=MAX_PENDING).map(|i| format!("M\t/mnt/mac/f{i}")).collect();
+        p.add(many.iter().map(String::as_str));
+        assert_eq!(p.lines.len(), MAX_PENDING);
+        assert!(!p.is_empty());
+        // Which trees may be kept still changes.
+        p.add(["R\t/mnt/mac", "W\t/mnt/mac/Users/a", "L\t/mnt/mac", "E\t/mnt/mac"].into_iter());
+        assert_eq!(p.lines.len(), MAX_PENDING + 2);
+        assert_eq!(p.lines.back().unwrap(), "W\t/mnt/mac/Users/a\n");
+        assert_eq!(p.next_lines(1), ["E\t/mnt/mac\n", "M\t/mnt/mac/f0\n"]);
+        assert_eq!(p.next_lines(1), ["M\t/mnt/mac/f1\n"]);
+    }
+
+    #[test]
+    fn a_mac_change_that_cant_be_written_ends_what_is_kept() {
+        let mut p = Pending::default();
+        p.add(["C\t/mnt/mac/Users/a/Icon\r", "M\t/mnt/mac/Users/a/x"].into_iter());
+        assert_eq!(p.next_lines(1), ["E\t/mnt/mac\n", "M\t/mnt/mac/Users/a/x\n"]);
+        // Not about the Mac: nothing kept depends on it.
+        p.add(["M\t/mnt/c/Users/a/b\rc", "X\tjunk"].into_iter());
+        assert!(p.is_empty());
     }
 
     #[test]
