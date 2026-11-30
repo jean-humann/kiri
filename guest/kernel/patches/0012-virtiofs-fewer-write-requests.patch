@@ -1,0 +1,197 @@
+# Header: fewer FUSE requests for writes and creates on caller_owner
+# (virtiofs) mounts: the macOS bind mounts and the read-only Rosetta share
+# (#1043).
+#
+# 1. security.capability: file_remove_privs() asked Apple's server for it
+#    before every write(), since S_NOSEC needs FUSE_HANDLE_KILLPRIV_V2, which
+#    the server doesn't offer. The server does store this xattr (set from the
+#    VM or the Mac), so it can't be assumed absent. Remember its absence per
+#    inode (FUSE_I_NO_CAPS) only while the inode's attributes are valid, so a
+#    capability set on the Mac is missed for at most the attribute timeout.
+#    Refreshing the attributes, invalidating the mode (a change seen on the
+#    Mac), their timeout, and any xattr change from the VM forget it; a
+#    generation count (caps_gen) keeps a reply that raced with one of these
+#    from recording a stale absence. Only size-0 probes are answered from it:
+#    the killpriv check, and the first step of a program's getxattr, which can
+#    so miss a capability set on the Mac for up to the attribute timeout, as
+#    stat() can miss a mode change made there. exec reads the capability with
+#    a buffer and always asks the server, as does any read of a capability
+#    that is present. write() doesn't refresh the attributes, so a file kept
+#    open and written to for longer than the timeout asks again before each
+#    write, as it did before. S_NOSEC is not used instead: an attribute refresh
+#    clears it but the timeout doesn't, and the VFS checks it before FUSE sees a
+#    write or truncate, so a capability set on the Mac could survive every write
+#    through a file the VM keeps open.
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -128,6 +128,9 @@
+ 	/* Which attributes are invalid */
+ 	u32 inval_mask;
+ 
++	/* caller_owner: bumped when FUSE_I_NO_CAPS is forgotten; fi->lock */
++	u32 caps_gen;
++
+ 	/** The sticky bit in inode->i_mode may have been removed, so
+ 	    preserve the original mode */
+ 	umode_t orig_i_mode;
+@@ -240,6 +243,8 @@
+ 	/* Explicit uid/gid set via chown on caller_owner mounts */
+ 	FUSE_I_CHOWN_UID,
+ 	FUSE_I_CHOWN_GID,
++	/* caller_owner: security.capability was absent (see xattr.c) */
++	FUSE_I_NO_CAPS,
+ };
+ 
+ struct fuse_conn;
+@@ -1052,6 +1057,13 @@
+ 	return unlikely(test_bit(FUSE_I_BAD, &get_fuse_inode(inode)->state));
+ }
+ 
++/* Forget a cached absence of security.capability. Caller holds fi->lock. */
++static inline void fuse_forget_no_caps(struct fuse_inode *fi)
++{
++	fi->caps_gen++;
++	clear_bit(FUSE_I_NO_CAPS, &fi->state);
++}
++
+ static inline struct folio **fuse_folios_alloc(unsigned int nfolios, gfp_t flags,
+ 					       struct fuse_folio_desc **desc)
+ {
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -315,6 +315,8 @@
+ 	 * anyway. Its less efficient but should be safe.
+ 	 */
+ 	inode->i_flags &= ~S_NOSEC;
++	if (fc->caller_owner)
++		fuse_forget_no_caps(fi);
+ }
+ 
+ u32 fuse_get_cache_mask(struct inode *inode)
+--- a/fs/fuse/xattr.c
++++ b/fs/fuse/xattr.c
+@@ -11,6 +11,45 @@
+ #include <linux/xattr.h>
+ #include <linux/posix_acl_xattr.h>
+ 
++/*
++ * file_remove_privs() asks for security.capability before every write: S_NOSEC
++ * is never set without FUSE_HANDLE_KILLPRIV_V2, which Apple's virtiofs server
++ * does not offer. That server does keep security.capability, set from the VM
++ * or from the Mac, so its absence can't be assumed. On caller_owner mounts it
++ * is remembered instead, for as long as the inode's attributes stay valid, so
++ * a capability set on the Mac is missed for at most the attribute timeout.
++ * Refreshing the attributes, invalidating the mode (a change seen on the Mac)
++ * or their timeout ends it, and so does any xattr change made from the VM;
++ * caps_gen keeps a reply that raced with one of these from recording a stale
++ * absence. Only size-0 probes are answered from it: the killpriv check and
++ * the first step of a program's getxattr. exec reads the capability with a
++ * buffer and always asks. A capability that is present is always read from
++ * the server. write() does not refresh the attributes, so a file kept open
++ * and written to for longer than the timeout asks again before each write.
++ */
++static bool fuse_is_caps(struct inode *inode, const char *name)
++{
++	return get_fuse_conn(inode)->caller_owner &&
++	       !strcmp(name, XATTR_NAME_CAPS);
++}
++
++static bool fuse_caps_attr_valid(struct fuse_inode *fi)
++{
++	return !(READ_ONCE(fi->inval_mask) & STATX_MODE) &&
++	       time_before64(get_jiffies_64(), READ_ONCE(fi->i_time));
++}
++
++static void fuse_xattr_changed(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	if (!get_fuse_conn(inode)->caller_owner)
++		return;
++	spin_lock(&fi->lock);
++	fuse_forget_no_caps(fi);
++	spin_unlock(&fi->lock);
++}
++
+ int fuse_setxattr(struct inode *inode, const char *name, const void *value,
+ 		  size_t size, int flags, unsigned int extra_flags)
+ {
+@@ -22,6 +61,7 @@
+ 	if (fm->fc->no_setxattr)
+ 		return -EOPNOTSUPP;
+ 
++	fuse_xattr_changed(inode);
+ 	memset(&inarg, 0, sizeof(inarg));
+ 	inarg.size = size;
+ 	inarg.flags = flags;
+@@ -38,6 +78,7 @@
+ 	args.in_args[2].size = size;
+ 	args.in_args[2].value = value;
+ 	err = fuse_simple_request(fm, &args);
++	fuse_xattr_changed(inode);
+ 	if (err == -ENOSYS) {
+ 		fm->fc->no_setxattr = 1;
+ 		err = -EOPNOTSUPP;
+@@ -55,11 +96,26 @@
+ 	FUSE_ARGS(args);
+ 	struct fuse_getxattr_in inarg;
+ 	struct fuse_getxattr_out outarg;
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	bool caps = fuse_is_caps(inode, name);
++	u32 caps_gen = 0;
+ 	ssize_t ret;
+ 
+ 	if (fm->fc->no_getxattr)
+ 		return -EOPNOTSUPP;
+ 
++	if (caps) {
++		/* Under fi->lock, so a refresh in progress is seen whole. */
++		spin_lock(&fi->lock);
++		if (!size && test_bit(FUSE_I_NO_CAPS, &fi->state) &&
++		    fuse_caps_attr_valid(fi)) {
++			spin_unlock(&fi->lock);
++			return -ENODATA;
++		}
++		caps_gen = fi->caps_gen;
++		spin_unlock(&fi->lock);
++	}
++
+ 	memset(&inarg, 0, sizeof(inarg));
+ 	inarg.size = size;
+ 	args.opcode = FUSE_GETXATTR;
+@@ -80,6 +136,19 @@
+ 		args.out_args[0].value = &outarg;
+ 	}
+ 	ret = fuse_simple_request(fm, &args);
++	if (caps) {
++		/*
++		 * Remember an absence unless the attributes were refreshed or
++		 * an xattr changed while the request was out; forget it on
++		 * any other reply.
++		 */
++		spin_lock(&fi->lock);
++		if (ret != -ENODATA)
++			fuse_forget_no_caps(fi);
++		else if (fi->caps_gen == caps_gen && fuse_caps_attr_valid(fi))
++			set_bit(FUSE_I_NO_CAPS, &fi->state);
++		spin_unlock(&fi->lock);
++	}
+ 	if (!ret && !size)
+ 		ret = min_t(size_t, outarg.size, XATTR_SIZE_MAX);
+ 	if (ret == -ENOSYS) {
+@@ -162,6 +231,7 @@
+ 	if (fm->fc->no_removexattr)
+ 		return -EOPNOTSUPP;
+ 
++	fuse_xattr_changed(inode);
+ 	args.opcode = FUSE_REMOVEXATTR;
+ 	args.nodeid = get_node_id(inode);
+ 	args.in_numargs = 2;
+@@ -169,6 +239,7 @@
+ 	args.in_args[1].size = strlen(name) + 1;
+ 	args.in_args[1].value = name;
+ 	err = fuse_simple_request(fm, &args);
++	fuse_xattr_changed(inode);
+ 	if (err == -ENOSYS) {
+ 		fm->fc->no_removexattr = 1;
+ 		err = -EOPNOTSUPP;
