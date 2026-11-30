@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1043 Guest kernel: fewer FUSE requests for writes and creates on macOS bind mounts (unreleased)
+- Fixes: #1043 macOS bind mounts: every close sent FUSE_FLUSH, every write() a GETXATTR security.capability, and every create a GETATTR of the parent directory
+- Caused: none known
+- Caused by: -
+- Check: `bind-write-requests`, `bind-write-caps`, `bind-write-close`, `bind-dir-after-create`, `guest/kernel/patches/0012-virtiofs-fewer-write-requests.patch`
+
 ### #1029 Guest kernel: repair unfinished L4 checksums on unflagged virtio-net RX frames (unreleased)
 - Fixes: #1029 macOS: containers can't reach another VM on the same Mac: its TCP replies arrive with unfinished checksums and are dropped
 - Caused: none known

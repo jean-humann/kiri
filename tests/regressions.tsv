@@ -276,6 +276,10 @@ layer-gc-rmi-df	#722	removing an image left its unpacked layers in /var/lib/kiri
 layer-gc-rmi-disk	#722	docker rmi left the removed image's unpacked layer directory and .done marker on disk in /var/lib/kiri/layers
 layer-gc-container-keeps-layer	#722	layer GC after overwriting a tag must keep layers still used by an existing container and reclaim them once that container is removed
 bind-recreate	#402	deleting or replacing a bind-mounted file on the Mac left a stale guest dentry until Apple's cache timeout, causing ENOENT or truncated reads (#399)
+bind-write-requests	#1043	every close on a macOS bind mount sent FUSE_FLUSH, every write() a GETXATTR security.capability and every create a GETATTR of the directory
+bind-write-caps	#1043	skipping the security.capability GETXATTR must still let a write remove a capability set from the VM or on the Mac
+bind-write-close	#1043	skipping FUSE_FLUSH must still leave written and mmapped data on the Mac when the file is closed
+bind-dir-after-create	#1043	keeping a directory's mode cached after a create must still show its new times, size and listing at once
 hostnet-published-loopback	#732	a port published on 127.0.0.1 was unreachable from a --network host container at 127.0.0.1 (Mac): connection refused
 hostnet-published-every-address	#732	the same for a port published on every address
 hostnet-dns-kiri	#732	a --network host container asked the Mac's resolver for the VM network directly, with no fallback when it refused
@@ -422,6 +426,7 @@ crates/kiri/src/usb/helper.rs	#1013	macOS USB helper staged signed binaries thro
 crates/kiri-win/src/update.rs	#1013	Windows MSI updater staged in %TEMP% and lacked WinVerifyTrust Authenticode / Ed25519 signature verification before silent msiexec
 crates/kiri/src/diag/redact.rs	#994	kiri diag did not redact JSON secret values truncated before their closing quote at end of text
 guest/kernel/patches/0011-virtio-net-repair-unfinished-checksums.patch	#1029	macOS Virtualization.framework delivered replies from another bridged/shared VM on the same Mac with unfinished pseudo-header-only TX checksums and no DATA_VALID flag, causing the guest kernel to drop them on host and container paths
+guest/kernel/patches/0012-virtiofs-fewer-write-requests.patch	#1043	the guest kernel sent a FUSE_FLUSH at every close, a GETXATTR security.capability before every write() and a GETATTR of the parent after every create on macOS bind mounts
 crates/kiri/src/ui/mod.rs	#1031	containers with a Compose project label and a missing service label showed undefined.<project> in the UI (and an empty service label or the menu lost the local address) instead of falling back to the container name, and HTTPS links were emitted for names TLS refuses
 tests/ui/compose-no-compose-file.js	#1031	projects carrying only com.docker.compose.project without config_files or working_dir showed the missing-compose-file warning instead of a plain notice
 tests/ui/compose-label-only-services.js	#1031	containers carrying com.docker.compose.project without com.docker.compose.service produced a phantom empty-name service in project_row and a Not created row in cmpUnmade

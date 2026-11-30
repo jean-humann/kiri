@@ -1216,6 +1216,16 @@ code bind-mount-missing 125 $D run --rm --mount type=bind,source=/kiri/does/not/
 t bind-v-creates "made 755 755" bash -c "$D run --rm -v $BIND/new/dir:/n alpine true && [ -d $BIND/new/dir ] && perl -e 'print q(made); printf q( %o), (stat)[2] & 07777 for @ARGV' $BIND/new $BIND/new/dir"
 t bind-file "from the mac" $D run --rm -v "$BIND/hello.txt:/etc/greeting" alpine cat /etc/greeting
 code bind-recreate 0 env D="$D" bash "$(dirname "$0")/bind-recreate.sh"
+# Writing files on a macOS bind mount sent a FUSE_FLUSH at every close, a
+# GETXATTR security.capability before every write() and a GETATTR of the
+# directory after every create (#1043); the guest's own tracepoint counts them.
+only mac t bind-write-requests "write-requests-ok" env D="$D" bash "$(dirname "$0")/bind-write-requests.sh"
+# What those requests guaranteed still holds: a capability set from the VM or
+# on the Mac is removed by the next write, data written or mmapped is on the
+# Mac at close, and a directory's times and listing change at once (#1043).
+only mac t bind-write-caps "caps-vm caps-mac" env D="$D" bash "$(dirname "$0")/bind-write-coherence.sh" caps
+only mac t bind-write-close "write-ok mmap-ok" env D="$D" bash "$(dirname "$0")/bind-write-coherence.sh" close
+only mac t bind-dir-after-create "dir-ok" env D="$D" bash "$(dirname "$0")/bind-write-coherence.sh" dir
 # On macOS, Apple's virtiofs server echoes the caller's UID/GID per request
 # and caches inode attributes for 1 s; concurrent root stat/ls or
 # /proc/kiri-fsnotify walks used to overwrite shared i_uid/i_gid to 0 and
