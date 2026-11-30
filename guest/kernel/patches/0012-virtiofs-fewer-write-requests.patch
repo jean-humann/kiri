@@ -22,6 +22,14 @@
 #    clears it but the timeout doesn't, and the VFS checks it before FUSE sees a
 #    write or truncate, so a capability set on the Mac could survive every write
 #    through a file the VM keeps open.
+#
+# 2. FLUSH: with no POSIX locks on the server (no_lock) and no writeback
+#    cache, every write has reached the server before write() returns, so
+#    close() no longer sends FUSE_FLUSH (no_flush). fuse_flush() still writes
+#    back dirty mmap pages and returns their errors; fsync() is unchanged. If
+#    the Mac's file system reports a write error only when the file is
+#    closed there (a network volume, say), close() in the VM no longer
+#    returns it; fsync() still does.
 --- a/fs/fuse/fuse_i.h
 +++ b/fs/fuse/fuse_i.h
 @@ -128,6 +128,9 @@
@@ -68,6 +76,24 @@
  }
  
  u32 fuse_get_cache_mask(struct inode *inode)
+@@ -1472,6 +1474,17 @@
+ 
+ 		init_server_timeout(fc, timeout);
+ 
++		/*
++		 * caller_owner (Apple's server): with no POSIX locks on the
++		 * server (no_lock) and no writeback cache, every write has
++		 * reached the server before write() returned, so a FLUSH at
++		 * close has no lock to release and no data to send.
++		 * fuse_flush() still writes back dirty mmap pages and returns
++		 * their errors.
++		 */
++		if (fc->caller_owner && fc->no_lock && !fc->writeback_cache)
++			fc->no_flush = 1;
++
+ 		fm->sb->s_bdi->ra_pages =
+ 				min(fm->sb->s_bdi->ra_pages, ra_pages);
+ 		fc->minor = arg->minor;
 --- a/fs/fuse/xattr.c
 +++ b/fs/fuse/xattr.c
 @@ -11,6 +11,45 @@
